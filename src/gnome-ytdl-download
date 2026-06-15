@@ -327,6 +327,47 @@ def looks_like_auth_error(text):
     return any(h in low for h in _AUTH_HINTS)
 
 
+# Failures that browser cookies cannot fix. We must never run the cookie
+# retries for these: a rate-limit (429) would only get worse with more
+# requests, and a "no media" page will never produce a download.
+_NO_RETRY_HINTS = [
+    "http error 429",
+    "too many requests",
+    "no video",
+    "no media",
+    "no formats found",
+    "no playable",
+    "unable to extract",
+    "unsupported url",
+    "there is no video",
+]
+
+
+def should_not_retry(text):
+    low = text.lower()
+    return any(h in low for h in _NO_RETRY_HINTS)
+
+
+def classify_failure(text):
+    """A short, user-facing reason for a failed download, or None to fall back
+    to the generic message. Checked most-specific first."""
+    low = text.lower()
+    if "http error 429" in low or "too many requests" in low:
+        return "The site is rate-limiting requests. Wait a bit and try again."
+    if any(h in low for h in (
+        "no video", "no media", "no formats found", "no playable",
+        "unable to extract", "unsupported url", "there is no video",
+    )):
+        return "No downloadable video or audio was found at that URL."
+    if "in your country" in low or "in your region" in low \
+            or "in your location" in low or "geo restrict" in low \
+            or "geo-restrict" in low:
+        return "This content is not available in your region."
+    if looks_like_auth_error(low):
+        return "This needs a login the available browser cookies could not satisfy."
+    return None
+
+
 # ---------------------------------------------------------------------------
 # Download worker
 # ---------------------------------------------------------------------------
@@ -405,13 +446,17 @@ class Downloader:
             if self._cancel.is_set():
                 self._emit_done(False, "Cancelled.")
                 return
-            # Only escalate to cookies if it looks like an auth failure and we
-            # still have browsers left to try.
+            # Escalate to cookies only for a genuine auth failure with a browser
+            # left to try. Never retry rate-limits or "no media" errors: cookies
+            # cannot fix them and retrying a 429 just hammers the site harder.
             more_to_try = i + 1 < len(attempts)
-            if not (looks_like_auth_error(output) and more_to_try):
+            if should_not_retry(output) \
+                    or not (looks_like_auth_error(output) and more_to_try):
                 break
             self._emit_line("Looks like this needs a login, trying browser cookies...")
-        self._emit_done(False, "Download failed. See log for details.")
+        message = classify_failure(last_output) \
+            or "Download failed. See Details for the full log."
+        self._emit_done(False, message)
         return last_output
 
     def _run_once(self, browser):
@@ -469,6 +514,10 @@ class DownloadWindow(Adw.ApplicationWindow):
         # True while the entry holds a clipboard-prefilled URL that the user
         # has not yet touched; the first click or keypress wipes it.
         self._prefilled = False
+
+        # Auto-close countdown shown after a successful download.
+        self._countdown_id = None
+        self._countdown_remaining = 0
 
         self.set_title("Download URL")
         self.set_default_size(560, 220)
@@ -531,8 +580,30 @@ class DownloadWindow(Adw.ApplicationWindow):
         self.log_expander.set_child(scroller)
         box.append(self.log_expander)
 
+        # Close button with an auto-close countdown, shown only after a
+        # successful download.
+        button_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+        button_row.set_halign(Gtk.Align.END)
+        self.close_button = Gtk.Button(label="Close")
+        self.close_button.set_visible(False)
+        self.close_button.connect("clicked", lambda *_: self.close())
+        button_row.append(self.close_button)
+        box.append(button_row)
+
         toolbar.set_content(box)
         self.set_content(toolbar)
+
+        # Any click or keypress anywhere in the window stops the auto-close
+        # countdown (the Close button stays usable). Capture phase so we see the
+        # event even when a child widget handles it.
+        win_click = Gtk.GestureClick()
+        win_click.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        win_click.connect("pressed", lambda *_: self._cancel_countdown())
+        self.add_controller(win_click)
+        win_keys = Gtk.EventControllerKey()
+        win_keys.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        win_keys.connect("key-pressed", self._on_window_key)
+        self.add_controller(win_keys)
 
         self._prefill_from_clipboard()
 
@@ -590,6 +661,34 @@ class DownloadWindow(Adw.ApplicationWindow):
         self._prefilled = False
         return False  # don't consume the key
 
+    def _on_window_key(self, controller, keyval, keycode, state):
+        self._cancel_countdown()
+        return False  # don't consume the key
+
+    def _start_close_countdown(self, seconds=3):
+        self._cancel_countdown()
+        self._countdown_remaining = seconds
+        self.close_button.set_visible(True)
+        self.close_button.set_label(f"Close ({seconds})")
+        # Millisecond timer (not timeout_add_seconds, which aligns to wall-clock
+        # second boundaries and coalesces, making the visible count stutter).
+        self._countdown_id = GLib.timeout_add(1000, self._tick_countdown)
+
+    def _tick_countdown(self):
+        self._countdown_remaining -= 1
+        if self._countdown_remaining <= 0:
+            self._countdown_id = None
+            self.close()
+            return GLib.SOURCE_REMOVE
+        self.close_button.set_label(f"Close ({self._countdown_remaining})")
+        return GLib.SOURCE_CONTINUE
+
+    def _cancel_countdown(self):
+        if self._countdown_id is not None:
+            GLib.source_remove(self._countdown_id)
+            self._countdown_id = None
+            self.close_button.set_label("Close")
+
     def _append_log(self, text):
         end = self.log_buffer.get_end_iter()
         self.log_buffer.insert(end, text + "\n")
@@ -636,6 +735,9 @@ class DownloadWindow(Adw.ApplicationWindow):
         GLib.idle_add(self._begin_download, url)
 
     def _begin_download(self, url):
+        # Reset any leftover countdown/Close button from a previous download.
+        self._cancel_countdown()
+        self.close_button.set_visible(False)
         self.button.set_sensitive(False)
         self.entry.set_sensitive(False)
         self.progress.set_visible(True)
@@ -659,6 +761,7 @@ class DownloadWindow(Adw.ApplicationWindow):
             self.progress.set_fraction(1.0)
             self.progress.set_text("100%")
             self._notify("Download complete", self.entry.get_text().strip())
+            self._start_close_countdown(3)
         else:
             self.log_expander.set_expanded(True)
             self._notify("Download failed", self.entry.get_text().strip())
