@@ -1,0 +1,709 @@
+#!/usr/bin/env python3
+"""
+gnome-ytdl-download: a small GTK4/Adwaita front-end for yt-dlp.
+
+Launched by the Nautilus "Download URL" context-menu item (or from a terminal).
+It shows a URL prompt pre-filled from the clipboard when the clipboard holds an
+http(s) link, downloads with yt-dlp into the target folder, shows live progress,
+and retries with browser cookies if the site needs a login.
+
+It also bootstraps its own runtime dependencies (yt-dlp, ffmpeg) on first run.
+"""
+
+import argparse
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, Gdk, GLib, Gtk  # noqa: E402
+
+APP_ID = "app.hawkins.GnomeYtdlDownload"
+
+# ---------------------------------------------------------------------------
+# Dependency bootstrap
+# ---------------------------------------------------------------------------
+
+def _is_debian_like():
+    return shutil.which("apt-get") is not None
+
+
+_YTDLP_PATH_CACHE = None
+
+
+def _yt_dlp_candidates():
+    seen = []
+    for p in (
+        shutil.which("yt-dlp"),
+        os.path.expanduser("~/.local/bin/yt-dlp"),
+        "/usr/bin/yt-dlp",
+    ):
+        if p and p not in seen and os.path.exists(p):
+            seen.append(p)
+    return seen
+
+
+def _runs_ok(path):
+    """True only if `path --version` actually executes (rc 0). Catches a
+    pipx venv whose Python interpreter was removed by a system upgrade."""
+    try:
+        return subprocess.run(
+            [path, "--version"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            env=subprocess_env(), timeout=25,
+        ).returncode == 0
+    except Exception:
+        return False
+
+
+def _yt_dlp_path(refresh=False):
+    """Return a yt-dlp that genuinely runs, or None. Mere file existence is
+    not enough: a broken interpreter symlink exists but fails to exec."""
+    global _YTDLP_PATH_CACHE
+    if refresh:
+        _YTDLP_PATH_CACHE = None
+    if _YTDLP_PATH_CACHE:
+        return _YTDLP_PATH_CACHE
+    for p in _yt_dlp_candidates():
+        if _runs_ok(p):
+            _YTDLP_PATH_CACHE = p
+            return p
+    return None
+
+
+def _first_existing(*paths):
+    for p in paths:
+        if p and os.path.exists(p):
+            return p
+    return None
+
+
+def _deno_path():
+    """Locate a deno binary (yt-dlp's default JS runtime for YouTube)."""
+    return shutil.which("deno") or _first_existing(
+        os.path.expanduser("~/.deno/bin/deno"),
+        "/usr/local/bin/deno",
+        "/usr/bin/deno",
+    )
+
+
+def subprocess_env():
+    """Environment for child processes, ensuring user-local bins are on PATH.
+
+    Nautilus may launch us with a minimal PATH, so make sure pipx's yt-dlp and
+    deno are discoverable by yt-dlp's own runtime auto-detection.
+    """
+    env = dict(os.environ)
+    extra = [
+        os.path.expanduser("~/.deno/bin"),
+        os.path.expanduser("~/.local/bin"),
+    ]
+    parts = env.get("PATH", "").split(os.pathsep)
+    for p in extra:
+        if p and p not in parts:
+            parts.insert(0, p)
+    env["PATH"] = os.pathsep.join(parts)
+    return env
+
+
+def missing_required():
+    """Dependencies that must be present before a download can run."""
+    missing = []
+    if not _yt_dlp_path():
+        missing.append("yt-dlp")
+    if not shutil.which("ffmpeg"):
+        missing.append("ffmpeg")
+    return missing
+
+
+def missing_recommended():
+    """Best-effort dependencies: improve reliability but never block a download."""
+    missing = []
+    if not _deno_path():
+        missing.append("deno")
+    return missing
+
+
+def missing_dependencies():
+    """Everything worth trying to install on first run (required + recommended)."""
+    return missing_required() + missing_recommended()
+
+
+def read_clipboard_text():
+    """Read the clipboard via a CLI tool. More reliable than a GTK read at
+    startup on Wayland, where a clipboard read needs keyboard focus first.
+    Returns the text, or None if no tool succeeds."""
+    for cmd in (
+        ["wl-paste", "--no-newline"],
+        ["xclip", "-selection", "clipboard", "-o"],
+        ["xsel", "--clipboard", "--output"],
+    ):
+        if not shutil.which(cmd[0]):
+            continue
+        try:
+            res = subprocess.run(
+                cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                text=True, timeout=3, env=subprocess_env(),
+            )
+            if res.returncode == 0 and res.stdout:
+                return res.stdout
+        except Exception:
+            continue
+    return None
+
+
+def _ensure_pipx():
+    """Make sure pipx is available; install it for the user if needed."""
+    if shutil.which("pipx"):
+        return "pipx"
+    # `python3 -m pipx` works if the module is installed without a launcher.
+    if subprocess.run(
+        [sys.executable, "-m", "pipx", "--version"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    ).returncode == 0:
+        return f"{sys.executable} -m pipx"
+    # Try to install pipx into the user site.
+    subprocess.run(
+        [sys.executable, "-m", "pip", "install", "--user", "--break-system-packages", "pipx"],
+        check=False,
+    )
+    if subprocess.run(
+        [sys.executable, "-m", "pipx", "--version"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    ).returncode == 0:
+        return f"{sys.executable} -m pipx"
+    return None
+
+
+def install_dependencies(log):
+    """Install yt-dlp (via pipx) and ffmpeg (via apt). `log` is a callable."""
+    ok = True
+
+    if not _yt_dlp_path():
+        log("Installing yt-dlp via pipx...")
+        pipx = _ensure_pipx()
+        if pipx:
+            px = pipx.split()
+            # Plain install no-ops if a (possibly broken) venv already exists,
+            # so if it doesn't come up runnable, force a clean reinstall.
+            subprocess.run(px + ["install", "yt-dlp"])
+            if not _yt_dlp_path(refresh=True):
+                log("Existing yt-dlp is broken; reinstalling its environment...")
+                subprocess.run(px + ["reinstall", "yt-dlp"])
+            if not _yt_dlp_path(refresh=True):
+                subprocess.run(px + ["install", "--force", "yt-dlp"])
+        else:
+            log("Could not bootstrap pipx; falling back to pip --user.")
+            subprocess.run(
+                [sys.executable, "-m", "pip", "install", "--user",
+                 "--break-system-packages", "--upgrade", "yt-dlp"],
+                check=False,
+            )
+        if not _yt_dlp_path(refresh=True):
+            log("ERROR: yt-dlp still not runnable after install attempt.")
+            ok = False
+        else:
+            log("yt-dlp ready.")
+
+    if not shutil.which("ffmpeg"):
+        if _is_debian_like():
+            log("Installing ffmpeg via apt (you may be prompted for your password)...")
+            installer = (
+                ["pkexec", "apt-get", "install", "-y", "ffmpeg"]
+                if shutil.which("pkexec")
+                else ["sudo", "apt-get", "install", "-y", "ffmpeg"]
+            )
+            subprocess.run(["pkexec", "apt-get", "update"] if shutil.which("pkexec")
+                           else ["sudo", "apt-get", "update"], check=False)
+            subprocess.run(installer, check=False)
+        else:
+            log("ffmpeg missing and automatic install is only supported on "
+                "Debian/Ubuntu. Please install ffmpeg manually.")
+        if not shutil.which("ffmpeg"):
+            log("WARNING: ffmpeg not available; some merges/conversions may fail.")
+
+    # deno is recommended (yt-dlp's JS runtime for YouTube), best-effort only.
+    if not _deno_path():
+        log("Installing deno (JavaScript runtime for YouTube)...")
+        install_deno(log)
+        if _deno_path():
+            log("deno installed.")
+        else:
+            log("NOTE: deno not installed; YouTube still works but some formats "
+                "may be missing. Not required.")
+
+    return ok
+
+
+def install_deno(log):
+    """Install deno user-level via the official script. Best-effort."""
+    if not shutil.which("curl"):
+        if _is_debian_like():
+            installer = (["pkexec"] if shutil.which("pkexec") else ["sudo"])
+            subprocess.run(installer + ["apt-get", "install", "-y", "curl", "unzip"],
+                           check=False)
+        if not shutil.which("curl"):
+            log("curl is required to install deno automatically; skipping.")
+            return
+    try:
+        # The official installer drops deno into ~/.deno/bin (no root needed).
+        subprocess.run(
+            "curl -fsSL https://deno.land/install.sh | sh -s -- -y",
+            shell=True,
+            check=False,
+            env={**os.environ, "DENO_INSTALL": os.path.expanduser("~/.deno")},
+        )
+    except Exception as exc:  # noqa: BLE001
+        log(f"deno install failed: {exc}")
+
+
+# ---------------------------------------------------------------------------
+# Browser cookie detection
+# ---------------------------------------------------------------------------
+
+# yt-dlp keyword -> profile directory that indicates the browser is installed.
+# Firefox first: its cookies are not OS-keyring encrypted, so it is the most
+# reliable source on Linux.
+_BROWSER_PROFILES = [
+    ("firefox", "~/.mozilla/firefox"),
+    ("firefox", "~/snap/firefox/common/.mozilla/firefox"),
+    ("chrome", "~/.config/google-chrome"),
+    ("chromium", "~/.config/chromium"),
+    ("brave", "~/.config/BraveSoftware/Brave-Browser"),
+    ("edge", "~/.config/microsoft-edge"),
+    ("vivaldi", "~/.config/vivaldi"),
+    ("opera", "~/.config/opera"),
+]
+
+
+def detect_browsers():
+    """Ordered, de-duplicated list of yt-dlp browser keywords that are present."""
+    found = []
+    for keyword, path in _BROWSER_PROFILES:
+        if keyword in found:
+            continue
+        if os.path.isdir(os.path.expanduser(path)):
+            found.append(keyword)
+    return found
+
+
+# Substrings that suggest the failure is an authentication / login problem and
+# that retrying with cookies might help.
+_AUTH_HINTS = [
+    "sign in to confirm",
+    "sign in to view",
+    "log in",
+    "login required",
+    "requires authentication",
+    "private video",
+    "this video is private",
+    "members-only",
+    "join this channel",
+    "subscribe to",
+    "premium",
+    "age-restricted",
+    "age restricted",
+    "inappropriate",
+    "confirm your age",
+    "only available",
+    "http error 403",
+    "http error 401",
+    "use --cookies",
+    "cookies",
+    "account",
+]
+
+
+def looks_like_auth_error(text):
+    low = text.lower()
+    return any(h in low for h in _AUTH_HINTS)
+
+
+# ---------------------------------------------------------------------------
+# Download worker
+# ---------------------------------------------------------------------------
+
+_PCT_RE = re.compile(r"(\d{1,3}\.\d)%")
+
+_YTDLP_OPTS_CACHE = None
+
+
+def _yt_dlp_supports(option):
+    """True if `yt-dlp --help` advertises `option` (cached). Guards new flags
+    so an older yt-dlp doesn't abort on an unrecognised option."""
+    global _YTDLP_OPTS_CACHE
+    if _YTDLP_OPTS_CACHE is None:
+        try:
+            out = subprocess.run(
+                [_yt_dlp_path() or "yt-dlp", "--help"],
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, env=subprocess_env(),
+            ).stdout
+        except Exception:
+            out = ""
+        _YTDLP_OPTS_CACHE = out
+    return option in _YTDLP_OPTS_CACHE
+
+
+def build_command(url, dest, cookies_browser=None):
+    cmd = [
+        _yt_dlp_path() or "yt-dlp",
+        "--newline",
+        "--no-color",
+        "--progress",
+        "-o", os.path.join(dest, "%(title)s.%(ext)s"),
+    ]
+    # Let yt-dlp fetch its EJS challenge-solver from GitHub when supported, so
+    # the deno runtime can solve YouTube's JS challenges and expose all formats.
+    if _deno_path() and _yt_dlp_supports("--remote-components"):
+        cmd += ["--remote-components", "ejs:github"]
+    if cookies_browser:
+        cmd += ["--cookies-from-browser", cookies_browser]
+    cmd.append(url)
+    return cmd
+
+
+class Downloader:
+    """Runs yt-dlp in a background thread, with cookie auto-retry."""
+
+    def __init__(self, url, dest, on_line, on_progress, on_done):
+        self.url = url
+        self.dest = dest
+        self.on_line = on_line          # (str) -> None  (via idle_add by caller)
+        self.on_progress = on_progress  # (float 0..1) -> None
+        self.on_done = on_done          # (success: bool, message: str) -> None
+        self._cancel = threading.Event()
+
+    def cancel(self):
+        self._cancel.set()
+
+    def start(self):
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self):
+        attempts = [None] + detect_browsers()
+        last_output = ""
+        for i, browser in enumerate(attempts):
+            if self._cancel.is_set():
+                self._emit_done(False, "Cancelled.")
+                return
+            if browser:
+                self._emit_line(f"\nRetrying with cookies from {browser}...")
+            success, output = self._run_once(browser)
+            last_output = output
+            if success:
+                self._emit_done(True, "Download complete.")
+                return
+            if self._cancel.is_set():
+                self._emit_done(False, "Cancelled.")
+                return
+            # Only escalate to cookies if it looks like an auth failure and we
+            # still have browsers left to try.
+            more_to_try = i + 1 < len(attempts)
+            if not (looks_like_auth_error(output) and more_to_try):
+                break
+            self._emit_line("Looks like this needs a login, trying browser cookies...")
+        self._emit_done(False, "Download failed. See log for details.")
+        return last_output
+
+    def _run_once(self, browser):
+        cmd = build_command(self.url, self.dest, browser)
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+                env=subprocess_env(),
+            )
+        except FileNotFoundError:
+            self._emit_line("ERROR: yt-dlp not found.")
+            return False, "yt-dlp not found"
+        captured = []
+        for line in proc.stdout:
+            if self._cancel.is_set():
+                proc.terminate()
+                break
+            line = line.rstrip("\n")
+            captured.append(line)
+            self._emit_line(line)
+            m = _PCT_RE.search(line)
+            if m:
+                try:
+                    self.on_progress_safe(float(m.group(1)) / 100.0)
+                except ValueError:
+                    pass
+        proc.wait()
+        return proc.returncode == 0, "\n".join(captured)
+
+    # The callbacks must run on the GTK main thread.
+    def _emit_line(self, text):
+        GLib.idle_add(self.on_line, text)
+
+    def on_progress_safe(self, frac):
+        GLib.idle_add(self.on_progress, frac)
+
+    def _emit_done(self, success, message):
+        GLib.idle_add(self.on_done, success, message)
+
+
+# ---------------------------------------------------------------------------
+# GUI
+# ---------------------------------------------------------------------------
+
+class DownloadWindow(Adw.ApplicationWindow):
+    def __init__(self, app, dest):
+        super().__init__(application=app)
+        self.dest = dest
+        self.downloader = None
+
+        # True while the entry holds a clipboard-prefilled URL that the user
+        # has not yet touched; the first click or keypress wipes it.
+        self._prefilled = False
+
+        self.set_title("Download URL")
+        self.set_default_size(560, 220)
+
+        toolbar = Adw.ToolbarView()
+        header = Adw.HeaderBar()
+        toolbar.add_top_bar(header)
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        box.set_margin_top(18)
+        box.set_margin_bottom(18)
+        box.set_margin_start(18)
+        box.set_margin_end(18)
+
+        dest_label = Gtk.Label(
+            label=f"Saving to: {self._pretty_dest()}",
+            xalign=0,
+        )
+        dest_label.add_css_class("dim-label")
+        box.append(dest_label)
+
+        entry_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.entry = Gtk.Entry()
+        self.entry.set_hexpand(True)
+        self.entry.set_placeholder_text("Paste a video or audio URL...")
+        self.entry.connect("activate", lambda *_: self._start())
+        # Clear a clipboard-prefilled URL on first interaction (click or type),
+        # so the user doesn't have to backspace it out.
+        click = Gtk.GestureClick()
+        click.connect("pressed", self._on_entry_pressed)
+        self.entry.add_controller(click)
+        keys = Gtk.EventControllerKey()
+        keys.connect("key-pressed", self._on_entry_key)
+        self.entry.add_controller(keys)
+        entry_row.append(self.entry)
+        self.button = Gtk.Button(label="Download")
+        self.button.add_css_class("suggested-action")
+        self.button.connect("clicked", lambda *_: self._start())
+        entry_row.append(self.button)
+        box.append(entry_row)
+
+        self.progress = Gtk.ProgressBar()
+        self.progress.set_show_text(True)
+        self.progress.set_visible(False)
+        box.append(self.progress)
+
+        self.status = Gtk.Label(xalign=0)
+        self.status.add_css_class("dim-label")
+        box.append(self.status)
+
+        # Collapsible log.
+        self.log_expander = Gtk.Expander(label="Details")
+        scroller = Gtk.ScrolledWindow()
+        scroller.set_min_content_height(140)
+        scroller.set_vexpand(True)
+        self.log_view = Gtk.TextView(editable=False, cursor_visible=False)
+        self.log_view.set_monospace(True)
+        self.log_buffer = self.log_view.get_buffer()
+        scroller.set_child(self.log_view)
+        self.log_expander.set_child(scroller)
+        box.append(self.log_expander)
+
+        toolbar.set_content(box)
+        self.set_content(toolbar)
+
+        self._prefill_from_clipboard()
+
+    # -- helpers ----------------------------------------------------------
+    def _pretty_dest(self):
+        home = os.path.expanduser("~")
+        if self.dest.startswith(home):
+            return "~" + self.dest[len(home):]
+        return self.dest
+
+    def _apply_prefill(self, url):
+        self.entry.set_text(url)
+        self.entry.select_region(0, -1)
+        self._prefilled = True
+
+    def _prefill_from_clipboard(self):
+        # Primary: synchronous read via a clipboard CLI tool (works regardless
+        # of focus). Falls back to the GTK clipboard once the window is mapped.
+        text = read_clipboard_text()
+        if text and text.strip().lower().startswith("http"):
+            self._apply_prefill(text.strip())
+            return
+        self.connect("map", lambda *_: self._gtk_prefill())
+
+    def _gtk_prefill(self):
+        if self._prefilled or self.entry.get_text():
+            return
+        display = Gdk.Display.get_default()
+        if display is None:
+            return
+
+        def on_text(cb, result):
+            try:
+                text = cb.read_text_finish(result)
+            except GLib.Error:
+                return
+            if text and text.strip().lower().startswith("http") \
+                    and not self._prefilled and not self.entry.get_text():
+                self._apply_prefill(text.strip())
+
+        display.get_clipboard().read_text_async(None, on_text)
+
+    def _clear_prefill(self):
+        if self._prefilled:
+            self._prefilled = False
+            self.entry.set_text("")
+
+    def _on_entry_pressed(self, gesture, n_press, x, y):
+        # A click into a still-prefilled field wipes it before the cursor lands.
+        self._clear_prefill()
+
+    def _on_entry_key(self, controller, keyval, keycode, state):
+        # First keypress: drop the prefilled flag. The existing select-all means
+        # the keystroke already replaces the text, so just stop guarding it.
+        self._prefilled = False
+        return False  # don't consume the key
+
+    def _append_log(self, text):
+        end = self.log_buffer.get_end_iter()
+        self.log_buffer.insert(end, text + "\n")
+        # Autoscroll.
+        mark = self.log_buffer.create_mark(None, self.log_buffer.get_end_iter(), False)
+        self.log_view.scroll_mark_onscreen(mark)
+        return False
+
+    def _set_progress(self, frac):
+        self.progress.set_visible(True)
+        self.progress.set_fraction(min(max(frac, 0.0), 1.0))
+        self.progress.set_text(f"{int(frac * 100)}%")
+        return False
+
+    def _set_status(self, text):
+        self.status.set_label(text)
+        return False
+
+    # -- actions ----------------------------------------------------------
+    def _start(self):
+        url = self.entry.get_text().strip()
+        if not url:
+            self._set_status("Please enter a URL.")
+            return
+        missing = missing_dependencies()
+        if missing:
+            self._set_status("Installing dependencies: " + ", ".join(missing) + "...")
+            self.button.set_sensitive(False)
+            self.log_expander.set_expanded(True)
+            threading.Thread(
+                target=self._bootstrap_then_download, args=(url,), daemon=True
+            ).start()
+            return
+        self._begin_download(url)
+
+    def _bootstrap_then_download(self, url):
+        install_dependencies(lambda m: GLib.idle_add(self._append_log, m))
+        # Only required deps (yt-dlp, ffmpeg) block the download; recommended
+        # ones like deno are best-effort.
+        if missing_required():
+            GLib.idle_add(self._set_status, "Dependency install failed, see Details.")
+            GLib.idle_add(self.button.set_sensitive, True)
+            return
+        GLib.idle_add(self._begin_download, url)
+
+    def _begin_download(self, url):
+        self.button.set_sensitive(False)
+        self.entry.set_sensitive(False)
+        self.progress.set_visible(True)
+        self.progress.set_fraction(0.0)
+        self._set_status("Starting...")
+        self.downloader = Downloader(
+            url,
+            self.dest,
+            on_line=self._append_log,
+            on_progress=self._set_progress,
+            on_done=self._on_done,
+        )
+        self.downloader.start()
+        return False
+
+    def _on_done(self, success, message):
+        self._set_status(message)
+        self.button.set_sensitive(True)
+        self.entry.set_sensitive(True)
+        if success:
+            self.progress.set_fraction(1.0)
+            self.progress.set_text("100%")
+            self._notify("Download complete", self.entry.get_text().strip())
+        else:
+            self.log_expander.set_expanded(True)
+            self._notify("Download failed", self.entry.get_text().strip())
+        return False
+
+    def _notify(self, title, body):
+        if shutil.which("notify-send"):
+            try:
+                subprocess.Popen(["notify-send", "-a", "Download URL", title, body])
+            except Exception:
+                pass
+
+
+class DownloadApp(Adw.Application):
+    def __init__(self, dest):
+        super().__init__(application_id=APP_ID)
+        self.dest = dest
+
+    def do_activate(self):
+        win = DownloadWindow(self, self.dest)
+        win.present()
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Download a URL with yt-dlp.")
+    parser.add_argument("--dest", default=os.getcwd(),
+                        help="Destination directory (default: current directory).")
+    parser.add_argument("url", nargs="?", help="Optional URL to pre-fill.")
+    args = parser.parse_args()
+
+    dest = os.path.abspath(os.path.expanduser(args.dest))
+    if not os.path.isdir(dest):
+        dest = os.path.expanduser("~/Downloads")
+        os.makedirs(dest, exist_ok=True)
+
+    app = DownloadApp(dest)
+
+    if args.url:
+        # Pre-fill from the command line if given.
+        def _seed(*_):
+            app.props.active_window and app.props.active_window.entry.set_text(args.url)
+        app.connect("activate", _seed)
+
+    return app.run([])
+
+
+if __name__ == "__main__":
+    sys.exit(main())
